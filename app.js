@@ -1,0 +1,288 @@
+/* Vidrio Recruiting CRM v1 — static app (GitHub Pages). Talks to Supabase with the publishable key only; every
+   permission is enforced in Postgres (RLS + triggers). Role shown here comes from app_metadata (display only). */
+(function () {
+  'use strict';
+  const CFG = window.VIDRIO_RECRUITING_CONFIG || {};
+  const MEET = CFG.meetUrl || 'https://meet.google.com/eky-bmtg-hjk';
+  const STAGES = ['New / Uncontacted', 'Invited to Opportunity Call', 'Confirmed for Call', 'Attended Call / Follow-Up', 'No-Show / Reschedule',
+    'Ready to Onboard', 'Onboarding in Progress', 'Hired / Active Rep', 'Hold / Future Start', 'Not a Fit / Archived'];
+  const SOURCES = ['Indeed - luke@', 'Indeed - info@vidriofiber.com', 'Website (vidriosales.com/apply)', 'Referral', 'Direct'];
+  const ONB = ['Not Started', 'Packet Sent', 'Credentials Pending', 'Active'];
+  const TZ = { PT: 'America/Los_Angeles', MT: 'America/Denver', CT: 'America/Chicago', ET: 'America/New_York' };
+  const $ = (sel, el) => (el || document).querySelector(sel);
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const opts = (list, cur, blank) => (blank ? '<option value="">' + esc(blank) + '</option>' : '') + list.map((s) => '<option' + (s === cur ? ' selected' : '') + '>' + esc(s) + '</option>').join('');
+  const toast = (m) => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2800); };
+  const errMsg = (e) => { const m = (e && (e.message || e.error_description)) || 'Something went wrong'; return /onboarding_status/.test(m) ? 'Only an admin can change onboarding status.' : /row-level security|permission denied/.test(m) ? 'You do not have permission to do that.' : m; };
+
+  // ---------- Monday Opportunity Call (Mon 10:00 AM Pacific) ----------
+  function nextMondayCall(now) {
+    now = now || new Date();
+    const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', hour12: false }).formatToParts(now);
+    const g = (t) => p.find((x) => x.type === t).value;
+    const wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(g('weekday'));
+    let add = (1 - wd + 7) % 7; if (add === 0 && Number(g('hour')) >= 11) add = 7;
+    const d = new Date(Date.UTC(+g('year'), +g('month') - 1, +g('day') + add, 18, 0)); // 10:00 PST = 18:00 UTC
+    const off = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour: 'numeric', hour12: false }).format(d));
+    if (off === 11) d.setUTCHours(17); // PDT: 10:00 = 17:00 UTC
+    return d;
+  }
+  const fmtIn = (d, tz, o) => new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: TZ[tz] || TZ.PT }, o)).format(d);
+  const callTime = (tz) => fmtIn(nextMondayCall(), tz, { hour: 'numeric', minute: '2-digit' }) + ' ' + (tz || 'PT');
+  const isoDate = (d) => d.toISOString().slice(0, 10);
+  const nextMondayDate = () => fmtIn(nextMondayCall(), 'PT', { year: 'numeric', month: '2-digit', day: '2-digit' }).replace(/(\d+)\/(\d+)\/(\d+)/, '$3-$1-$2');
+  const fmtDate = (s) => (s ? new Date(s.length === 10 ? s + 'T12:00:00' : s).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '');
+  const fmtDT = (s) => (s ? new Date(s).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '');
+  const toLocalInput = (s) => { if (!s) return ''; const d = new Date(s); const z = new Date(d.getTime() - d.getTimezoneOffset() * 60000); return z.toISOString().slice(0, 16); };
+
+  // ---------- data layer ----------
+  function supabaseApi() {
+    const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { persistSession: true, detectSessionInUrl: true, flowType: 'implicit' } });
+    const ok = (r) => { if (r.error) throw r.error; return r.data; };
+    return {
+      demo: false, sb,
+      async session() { return ok(await sb.auth.getSession()).session; },
+      async signIn(email, password) { return ok(await sb.auth.signInWithPassword({ email, password })); },
+      async signOut() { await sb.auth.signOut(); },
+      async reset(email) { return ok(await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname })); },
+      async setPassword(password) { return ok(await sb.auth.updateUser({ password })); },
+      async candidates() { return ok(await sb.from('candidate_board').select('*').order('created_at', { ascending: false }).limit(1000)); },
+      async profiles() { return ok(await sb.from('profiles').select('id, full_name, email, role, active').order('full_name')); },
+      async update(id, patch) { return ok(await sb.from('candidates').update(patch).eq('id', id).select().single()); },
+      async create(row) { return ok(await sb.from('candidates').insert(row).select().single()); },
+      async remove(ids) { return ok(await sb.from('candidates').delete().in('id', ids).select('id')); },
+      async notes(id) { return ok(await sb.from('candidate_notes').select('*').eq('candidate_id', id).order('created_at', { ascending: false })); },
+      async addNote(id, body) { return ok(await sb.from('candidate_notes').insert({ candidate_id: id, body }).select().single()); },
+      async handOff(id) { return ok(await sb.rpc('hand_off_to_onboarding', { p_candidate_id: id })); },
+      async admin(body) { const r = await sb.functions.invoke('admin-users', { body }); if (r.error) { let m = 'Request failed'; try { m = (await r.error.context.json()).message || m; } catch (_) {} throw new Error(m); } return r.data; },
+      onAuth(cb) { sb.auth.onAuthStateChange((ev, s) => cb(ev, s)); },
+    };
+  }
+  const local = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) || location.protocol === 'file:';
+  const DEMO = local && /[?&]demo=1/.test(location.search) && window.VidrioMock;
+  const api = DEMO ? window.VidrioMock.api() : (CFG.supabaseUrl && CFG.supabaseKey ? supabaseApi() : null);
+
+  // ---------- state ----------
+  const S = { user: null, role: '', name: '', rows: [], profiles: [], view: 'table', scope: 'all', f: { stage: '', market: '', source: '', monday: false, q: '' }, sel: new Set(), recovery: false };
+  const isAdmin = () => S.role === 'admin';
+  const profName = (id) => (S.profiles.find((p) => p.id === id) || {}).full_name || '';
+
+  function render() {
+    const root = $('#app');
+    if (!api) { root.innerHTML = '<div class="login"><div class="card"><h1 class="brand">VIDRIO<small>RECRUITING</small></h1><p class="note">This site is not configured yet.</p></div></div>'; return; }
+    if (!S.user || S.recovery) return renderLogin(root);
+    renderApp(root);
+  }
+
+  function renderLogin(root, mode) {
+    mode = S.recovery ? 'set' : mode || 'in';
+    root.innerHTML = (DEMO ? '<div class="demo-banner">DEMO MODE — SYNTHETIC SAMPLE DATA</div>' : '') +
+      '<div class="login"><form class="card" id="lf" autocomplete="on"><h1 class="brand">VIDRIO<small>RECRUITING CRM</small></h1>' +
+      (mode === 'set' ? '<label for="pw1">New password</label><input id="pw1" type="password" minlength="10" required autocomplete="new-password"><label for="pw2">Confirm password</label><input id="pw2" type="password" minlength="10" required autocomplete="new-password"><button class="btn" type="submit">Save password</button>'
+        : '<label for="em">Email</label><input id="em" type="email" required autocomplete="username" placeholder="you@vidriosales.com">' +
+          (mode === 'in' ? '<label for="pw">Password</label><input id="pw" type="password" required autocomplete="current-password"><button class="btn" type="submit">Sign in</button><button class="linkbtn" type="button" id="forgot">Forgot your password?</button>'
+            : '<button class="btn" type="submit">Email me a reset link</button><button class="linkbtn" type="button" id="back">Back to sign in</button>')) +
+      '<p class="note">Invite-only. Logins are created by a Vidrio admin; there is no public sign-up.</p></form></div>';
+    $('#forgot') && $('#forgot').addEventListener('click', () => renderLogin(root, 'reset'));
+    $('#back') && $('#back').addEventListener('click', () => renderLogin(root, 'in'));
+    $('#lf').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        if (mode === 'set') {
+          if ($('#pw1').value !== $('#pw2').value) return toast('Passwords do not match');
+          await api.setPassword($('#pw1').value); S.recovery = false; history.replaceState(null, '', location.pathname); toast('Password saved'); await boot();
+        } else if (mode === 'reset') { await api.reset($('#em').value.trim()); toast('If that email has a login, a reset link is on its way.'); renderLogin(root, 'in'); }
+        else { await api.signIn($('#em').value.trim(), $('#pw').value); await boot(); }
+      } catch (err) { toast(mode === 'in' ? 'Email or password is incorrect' : errMsg(err)); }
+    });
+  }
+
+  function filtered() {
+    const f = S.f; const q = f.q.toLowerCase(); const mon = nextMondayDate();
+    return S.rows.filter((r) => (S.scope === 'mine' ? r.assigned_recruiter === S.user.id : true)
+      && (!f.stage || r.stage === f.stage) && (!f.market || r.target_market === f.market) && (!f.source || r.lead_source === f.source)
+      && (!f.monday || r.next_call_date === mon || ((r.stage === 'Invited to Opportunity Call' || r.stage === 'Confirmed for Call') && (!r.next_call_date || r.next_call_date >= isoDate(new Date()))))
+      && (!q || [r.full_name, r.phone, r.email, r.indeed_relay_email, r.location, r.target_market].some((v) => v && String(v).toLowerCase().includes(q))));
+  }
+
+  const contact = (r) => (r.phone ? '<a href="tel:' + esc(String(r.phone).replace(/[^\d+]/g, '')) + '">📞 ' + esc(r.phone) + '</a>' : '') +
+    (r.email ? '<a href="mailto:' + esc(r.email) + '">✉️ ' + esc(r.email) + '</a>' : '') +
+    (r.indeed_relay_email ? '<a href="mailto:' + esc(r.indeed_relay_email) + '" title="Indeed relay">↪ ' + esc(r.indeed_relay_email) + '</a>' : '');
+  const stageSel = (r) => '<select class="stage" data-stage="' + esc(r.id) + '" aria-label="Move stage">' + opts(STAGES, r.stage) + '</select>';
+  const callBadge = (r) => (r.call_attended ? '<span class="badge ok">attended</span>' : r.call_confirmed ? '<span class="badge ok">confirmed</span>' : r.stage === 'Invited to Opportunity Call' ? '<span class="badge warn">invited</span>' : '');
+
+  function renderApp(root) {
+    const rows = filtered();
+    const markets = [...new Set(S.rows.map((r) => r.target_market).filter(Boolean))].sort();
+    const call = nextMondayCall();
+    root.innerHTML = (DEMO ? '<div class="demo-banner">DEMO MODE — SYNTHETIC SAMPLE DATA (not real candidates)</div>' : '') +
+      '<header class="top"><h1 class="brand">VIDRIO<small>RECRUITING</small></h1><div class="who"><span>' + esc(S.name) + '</span><span class="email">' + esc(S.user.email) + '</span><span class="pill ' + (isAdmin() ? 'admin' : '') + '">' + esc(S.role || 'no role') + '</span><button class="btn ghost sm" id="out">Sign out</button></div></header><main>' +
+      '<section class="callbar"><b>MONDAY OPPORTUNITY CALL</b><span>' + esc(fmtIn(call, 'PT', { weekday: 'short', month: 'short', day: 'numeric' })) + ' · 10:00 AM PT</span><span class="tzs">' +
+      ['PT', 'MT', 'CT', 'ET'].map((t) => '<span>' + t + ' ' + esc(fmtIn(call, t, { hour: 'numeric', minute: '2-digit' })) + '</span>').join('') +
+      '</span><a class="mono" href="' + esc(MEET) + '" target="_blank" rel="noopener">' + esc(MEET.replace('https://', '')) + '</a><button class="btn sm" id="copymeet">Copy link</button></section>' +
+      (isAdmin() ? '<section class="admin-bar" id="adminbar"><span class="label">Admin</span><button class="btn sm danger" id="bulkdel"' + (S.sel.size ? '' : ' disabled') + '>Delete selected (' + S.sel.size + ')</button><button class="btn sm ghost" id="csv">Export full CSV</button><button class="btn sm ghost" id="invite">Invite user</button><button class="btn sm ghost" id="users">Team logins</button></section>' : '') +
+      '<section class="toolbar"><div class="seg" role="tablist"><button data-view="table" class="' + (S.view === 'table' ? 'on' : '') + '">Table</button><button data-view="board" class="' + (S.view === 'board' ? 'on' : '') + '">Board</button></div>' +
+      '<div class="seg"><button data-scope="mine" class="' + (S.scope === 'mine' ? 'on' : '') + '">My Recruits</button><button data-scope="all" class="' + (S.scope === 'all' ? 'on' : '') + '">All Recruits</button></div>' +
+      '<input type="search" id="q" placeholder="Search name, phone, email, location" value="' + esc(S.f.q) + '">' +
+      '<select id="fstage">' + opts(STAGES, S.f.stage, 'All stages') + '</select><select id="fmarket">' + opts(markets, S.f.market, 'All markets') + '</select><select id="fsource">' + opts(SOURCES, S.f.source, 'All sources') + '</select>' +
+      '<label class="check"><input type="checkbox" id="fmon"' + (S.f.monday ? ' checked' : '') + '> Upcoming Monday call</label><button class="btn sm" id="add">+ Add candidate</button><span class="muted">' + rows.length + ' shown</span></section>' +
+      (S.view === 'table' ? tableHtml(rows) : boardHtml(rows)) + '</main>';
+    wire(root);
+  }
+
+  function tableHtml(rows) {
+    if (!rows.length) return '<div class="tablewrap"><div class="empty">No candidates match these filters.</div></div>';
+    return '<div class="tablewrap"><table><thead><tr>' + (isAdmin() ? '<th><input type="checkbox" id="selall" aria-label="Select all"></th>' : '') +
+      '<th>Candidate</th><th>Contact</th><th>Stage</th><th>Monday call (their time)</th><th>Market</th><th>Source</th><th>Recruiter</th><th>Follow-up</th><th>Onboarding</th></tr></thead><tbody>' +
+      rows.map((r) => '<tr>' + (isAdmin() ? '<td><input type="checkbox" data-sel="' + esc(r.id) + '"' + (S.sel.has(r.id) ? ' checked' : '') + '></td>' : '') +
+        '<td><span class="name" data-open="' + esc(r.id) + '">' + esc(r.full_name) + '</span><div class="muted">' + esc(r.location || '') + (r.work_preference ? ' · ' + esc(r.work_preference) : '') + '</div></td>' +
+        '<td class="contact">' + contact(r) + '</td><td>' + stageSel(r) + '</td>' +
+        '<td><span class="mono">' + esc(callTime(r.timezone)) + '</span> ' + callBadge(r) + (r.next_call_date ? '<div class="muted">' + esc(fmtDate(r.next_call_date)) + '</div>' : '') + '</td>' +
+        '<td>' + esc(r.target_market || '') + (r.target_start_date ? '<div class="muted">start ' + esc(fmtDate(r.target_start_date)) + '</div>' : '') + '</td><td>' + esc(r.lead_source || '') + '</td>' +
+        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td><td><span class="badge">' + esc(r.onboarding_status) + '</span></td></tr>').join('') +
+      '</tbody></table></div>';
+  }
+
+  function boardHtml(rows) {
+    return '<div class="board">' + STAGES.map((s) => { const list = rows.filter((r) => r.stage === s);
+      return '<div class="col"><h3><span>' + esc(s) + '</span><span class="mono muted">' + list.length + '</span></h3>' + list.map((r) =>
+        '<div class="kcard"><div class="name" data-open="' + esc(r.id) + '">' + esc(r.full_name) + '</div><div class="meta">' + esc([r.location, r.target_market && '→ ' + r.target_market].filter(Boolean).join(' ')) + '</div>' +
+        '<div class="meta mono">Mon call ' + esc(callTime(r.timezone)) + ' ' + callBadge(r) + '</div><div class="contact">' + contact(r) + '</div>' +
+        '<div class="row">' + stageSel(r) + '<span class="muted">' + esc((r.assigned_recruiter_name || profName(r.assigned_recruiter) || '').split(' ')[0]) + '</span></div></div>').join('') + '</div>'; }).join('') + '</div>';
+  }
+
+  function wire(root) {
+    $('#out').addEventListener('click', async () => { await api.signOut(); S.user = null; render(); });
+    $('#copymeet').addEventListener('click', () => { navigator.clipboard && navigator.clipboard.writeText(MEET); toast('Meet link copied'); });
+    root.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { S.view = b.dataset.view; render(); }));
+    root.querySelectorAll('[data-scope]').forEach((b) => b.addEventListener('click', () => { S.scope = b.dataset.scope; render(); }));
+    const q = $('#q'); q.addEventListener('input', () => { S.f.q = q.value; clearTimeout(wire._t); wire._t = setTimeout(() => { render(); const n = $('#q'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 250); });
+    $('#fstage').addEventListener('change', (e) => { S.f.stage = e.target.value; render(); });
+    $('#fmarket').addEventListener('change', (e) => { S.f.market = e.target.value; render(); });
+    $('#fsource').addEventListener('change', (e) => { S.f.source = e.target.value; render(); });
+    $('#fmon').addEventListener('change', (e) => { S.f.monday = e.target.checked; render(); });
+    $('#add').addEventListener('click', () => openDrawer(null));
+    root.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', () => openDrawer(el.dataset.open)));
+    root.querySelectorAll('select[data-stage]').forEach((sel) => sel.addEventListener('change', () => moveStage(sel.dataset.stage, sel.value)));
+    if (isAdmin()) {
+      root.querySelectorAll('[data-sel]').forEach((c) => c.addEventListener('change', () => { c.checked ? S.sel.add(c.dataset.sel) : S.sel.delete(c.dataset.sel); render(); }));
+      const all = $('#selall'); all && all.addEventListener('change', () => { filtered().forEach((r) => (all.checked ? S.sel.add(r.id) : S.sel.delete(r.id))); render(); });
+      $('#bulkdel').addEventListener('click', bulkDelete); $('#csv').addEventListener('click', exportCsv);
+      $('#invite').addEventListener('click', inviteModal); $('#users').addEventListener('click', usersModal);
+    }
+  }
+
+  async function moveStage(id, stage) {
+    const r = S.rows.find((x) => x.id === id);
+    if (stage === 'Ready to Onboard') { if (!r.target_market || !r.target_start_date) { toast('Add a target market and start date first'); openDrawer(id, true); render(); return; } return handOff(id); }
+    try { const u = await api.update(id, { stage, last_contact_at: new Date().toISOString() }); Object.assign(r, u); toast('Moved to ' + stage); } catch (e) { toast(errMsg(e)); }
+    render();
+  }
+
+  async function handOff(id) {
+    const r = S.rows.find((x) => x.id === id);
+    if (!r.target_market || !r.target_start_date) { toast('Hand Off needs a target market and a target start date'); return false; }
+    try { const u = await api.handOff(id); Object.assign(r, u, { notes_count: (r.notes_count || 0) + 1 }); toast('Handed off to onboarding'); render(); return true; } catch (e) { toast(errMsg(e)); return false; }
+  }
+
+  async function bulkDelete() {
+    const ids = [...S.sel]; if (!ids.length) return;
+    if (!confirm('Permanently delete ' + ids.length + ' candidate(s) and their notes?')) return;
+    try { await api.remove(ids); S.rows = S.rows.filter((r) => !S.sel.has(r.id)); S.sel.clear(); toast('Deleted'); } catch (e) { toast(errMsg(e)); }
+    render();
+  }
+
+  function exportCsv() {
+    const cols = ['id', 'full_name', 'phone', 'email', 'indeed_relay_email', 'location', 'timezone', 'lead_source', 'job_posting', 'work_preference', 'target_market', 'how_heard', 'applied_date', 'stage', 'assigned_recruiter_name', 'next_call_date', 'call_confirmed', 'call_attended', 'last_contact_at', 'next_follow_up_at', 'target_start_date', 'ready_for_onboarding_at', 'onboarding_status', 'created_at', 'updated_at'];
+    const cell = (v) => { const s = v == null ? '' : String(v); return /[",\n]|^[=+\-@]/.test(s) ? '"' + s.replace(/^([=+\-@])/, "'$1").replace(/"/g, '""') + '"' : s; };
+    const csv = [cols.join(',')].concat(S.rows.map((r) => cols.map((c) => cell(r[c])).join(','))).join('\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'vidrio-recruits-' + isoDate(new Date()) + '.csv'; a.click();
+  }
+
+  function modal(html) { const o = document.createElement('div'); o.className = 'overlay'; o.innerHTML = '<div class="modal">' + html + '</div>'; o.addEventListener('click', (e) => { if (e.target === o) o.remove(); }); document.body.appendChild(o); return o; }
+
+  function inviteModal() {
+    const o = modal('<h2 class="brand">Invite user</h2><form id="inv"><label>Full name</label><input name="full_name" required><label>Email</label><input name="email" type="email" required><label>Role</label><select name="role"><option value="recruiter">recruiter</option><option value="admin">admin</option></select>' +
+      '<p class="note">Creates the login and gives you a one-time invite link to send them. They set their own password.</p><div class="actions"><button class="btn" type="submit">Create login</button><button class="btn ghost" type="button" id="x">Cancel</button></div><div id="invout"></div></form>');
+    $('#x', o).addEventListener('click', () => o.remove());
+    $('#inv', o).addEventListener('submit', async (e) => {
+      e.preventDefault(); const fd = new FormData(e.target);
+      try { const r = await api.admin({ action: 'invite', mode: 'link', email: fd.get('email'), full_name: fd.get('full_name'), role: fd.get('role') });
+        $('#invout', o).innerHTML = '<p class="note">Login created for ' + esc(r.user.email) + '.' + (r.invite_link ? ' <button class="btn sm" type="button" id="cpy">Copy invite link</button>' : '') + '</p>';
+        r.invite_link && $('#cpy', o).addEventListener('click', () => { navigator.clipboard.writeText(r.invite_link); toast('Invite link copied'); });
+        S.profiles = await api.profiles();
+      } catch (err) { toast(errMsg(err)); }
+    });
+  }
+
+  async function usersModal() {
+    const o = modal('<h2 class="brand">Team logins</h2><div id="ul" class="muted">Loading…</div><div class="actions"><button class="btn ghost" id="x">Close</button></div>');
+    $('#x', o).addEventListener('click', () => o.remove());
+    try { const r = await api.admin({ action: 'list' });
+      $('#ul', o).innerHTML = '<ul class="notes">' + r.users.map((u) => '<li><b>' + esc(profName(u.id) || u.full_name || u.email) + '</b> <span class="pill">' + esc(u.role || 'no role') + '</span>' + (u.disabled ? ' <span class="badge warn">disabled</span>' : '') + '<div class="when">' + esc(u.email) + ' · last sign-in ' + esc(fmtDT(u.last_sign_in_at) || 'never') + '</div></li>').join('') + '</ul>';
+    } catch (e) { $('#ul', o).textContent = errMsg(e); }
+  }
+
+  async function openDrawer(id, focusHandoff) {
+    const r = id ? S.rows.find((x) => x.id === id) : { full_name: '', timezone: 'PT', stage: 'New / Uncontacted', onboarding_status: 'Not Started', call_confirmed: false, call_attended: false, assigned_recruiter: S.user.id, applied_date: isoDate(new Date()) };
+    const recruiters = S.profiles.filter((p) => p.active !== false);
+    const o = document.createElement('div'); o.className = 'overlay';
+    const field = (k, label, type, extra) => '<div><label for="d_' + k + '">' + label + '</label><input id="d_' + k + '" name="' + k + '" type="' + (type || 'text') + '" value="' + esc(type === 'datetime-local' ? toLocalInput(r[k]) : r[k] || '') + '"' + (extra || '') + '></div>';
+    o.innerHTML = '<aside class="drawer" role="dialog" aria-label="Candidate"><form id="df"><h2>' + esc(r.full_name || 'New candidate') + '</h2>' +
+      (id ? '<div class="contact">' + contact(r) + '</div><p class="mono muted">Monday call for them: ' + esc(callTime(r.timezone)) + '</p>' : '') +
+      '<div class="section"><h4>Contact</h4><div class="grid2">' + field('full_name', 'Full name', 'text', ' required') + field('phone', 'Phone', 'tel') + field('email', 'Email', 'email') + field('indeed_relay_email', 'Indeed relay email', 'email') + field('location', 'Location (city, state)') +
+      '<div><label for="d_tz">Time zone</label><select id="d_tz" name="timezone">' + opts(['PT', 'MT', 'CT', 'ET'], r.timezone) + '</select></div></div></div>' +
+      '<div class="section"><h4>Application</h4><div class="grid2"><div><label>Lead source</label><select name="lead_source">' + opts(SOURCES, r.lead_source, '—') + '</select></div>' + field('job_posting', 'Job posting') +
+      '<div><label>Work preference</label><select name="work_preference">' + opts(['Local', 'Travel'], r.work_preference, '—') + '</select></div>' + field('target_market', 'Target market') + field('how_heard', 'How they heard') + field('applied_date', 'Applied date', 'date') + '</div></div>' +
+      '<div class="section"><h4>Pipeline</h4><div class="grid2"><div><label>Stage</label><select name="stage">' + opts(STAGES.filter((s) => s !== 'Ready to Onboard' || r.stage === s), r.stage) + '</select></div>' +
+      '<div><label>Assigned recruiter</label><select name="assigned_recruiter"><option value="">—</option>' + recruiters.map((p) => '<option value="' + esc(p.id) + '"' + (p.id === r.assigned_recruiter ? ' selected' : '') + '>' + esc(p.full_name) + '</option>').join('') + '</select></div>' +
+      field('next_call_date', 'Next call date', 'date') + field('target_start_date', 'Target start date', 'date') + field('last_contact_at', 'Last contact', 'datetime-local') + field('next_follow_up_at', 'Next follow-up', 'datetime-local') +
+      '<label class="check"><input type="checkbox" name="call_confirmed"' + (r.call_confirmed ? ' checked' : '') + '> Call confirmed</label><label class="check"><input type="checkbox" name="call_attended"' + (r.call_attended ? ' checked' : '') + '> Call attended</label></div></div>' +
+      '<div class="section"><h4>Onboarding handoff</h4><p>Status: ' + (isAdmin() ? '<select name="onboarding_status" class="inline">' + opts(ONB, r.onboarding_status) + '</select>' : '<span class="badge" title="Only an admin can change this">' + esc(r.onboarding_status) + ' 🔒</span>') +
+      (r.ready_for_onboarding_at ? ' · ready since ' + esc(fmtDT(r.ready_for_onboarding_at)) : '') + '</p>' + (id ? '<button type="button" class="btn" id="handoff">Hand Off to Onboarding</button>' : '') + '</div>' +
+      '<div class="actions"><button class="btn" type="submit">' + (id ? 'Save changes' : 'Add candidate') + '</button><button class="btn ghost" type="button" id="close">Close</button></div></form>' +
+      (id ? '<div class="section"><h4>Notes</h4><form id="nf"><textarea name="body" placeholder="Add a timestamped note…" required maxlength="5000"></textarea><button class="btn sm" type="submit">Add note</button></form><ul class="notes" id="notes"><li class="muted">Loading…</li></ul></div>' : '') + '</aside>';
+    o.addEventListener('click', (e) => { if (e.target === o) o.remove(); });
+    document.body.appendChild(o);
+    $('#close', o).addEventListener('click', () => o.remove());
+    const collect = () => { const fd = new FormData($('#df', o)); const p = {};
+      ['full_name', 'phone', 'email', 'indeed_relay_email', 'location', 'timezone', 'lead_source', 'job_posting', 'work_preference', 'target_market', 'how_heard', 'applied_date', 'stage', 'assigned_recruiter', 'next_call_date', 'target_start_date'].forEach((k) => { const v = String(fd.get(k) || '').trim(); p[k] = v === '' ? null : v; });
+      ['last_contact_at', 'next_follow_up_at'].forEach((k) => { const v = fd.get(k); p[k] = v ? new Date(v).toISOString() : null; });
+      p.call_confirmed = fd.get('call_confirmed') === 'on'; p.call_attended = fd.get('call_attended') === 'on';
+      if (isAdmin() && fd.get('onboarding_status')) p.onboarding_status = fd.get('onboarding_status');
+      if (!p.timezone) p.timezone = 'PT'; if (!p.stage) p.stage = 'New / Uncontacted'; return p; };
+    $('#df', o).addEventListener('submit', async (e) => { e.preventDefault();
+      try { const p = collect();
+        if (id) { const u = await api.update(id, p); Object.assign(r, u, { assigned_recruiter_name: profName(u.assigned_recruiter) }); toast('Saved'); }
+        else { const c = await api.create(p); S.rows.unshift(Object.assign(c, { assigned_recruiter_name: profName(c.assigned_recruiter), notes_count: 0 })); toast('Candidate added'); }
+        o.remove(); render(); } catch (err) { toast(errMsg(err)); } });
+    if (!id) return;
+    const ho = $('#handoff', o);
+    ho.addEventListener('click', async () => { const p = collect();
+      if (!p.target_market || !p.target_start_date) { toast('Fill in Target market and Target start date first'); ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus(); return; }
+      try { const u = await api.update(id, { target_market: p.target_market, target_start_date: p.target_start_date }); Object.assign(r, u); } catch (err) { return toast(errMsg(err)); }
+      if (await handOff(id)) { o.remove(); openDrawer(id); } });
+    if (focusHandoff) ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus();
+    const loadNotes = async () => { try { const n = await api.notes(id);
+      $('#notes', o).innerHTML = n.length ? n.map((x) => '<li class="' + esc(x.kind) + '"><div class="when">' + esc(fmtDT(x.created_at)) + ' · ' + esc(x.author_name || '') + '</div>' + esc(x.body) + '</li>').join('') : '<li class="muted">No notes yet.</li>'; } catch (e) { $('#notes', o).textContent = errMsg(e); } };
+    loadNotes();
+    $('#nf', o).addEventListener('submit', async (e) => { e.preventDefault(); const t = e.target.body.value.trim(); if (!t) return;
+      try { await api.addNote(id, t); e.target.reset(); r.notes_count = (r.notes_count || 0) + 1; r.last_contact_at = r.last_contact_at; loadNotes(); toast('Note added'); } catch (err) { toast(errMsg(err)); } });
+  }
+
+  async function boot() {
+    const s = await api.session();
+    S.user = s ? s.user : null;
+    if (!S.user) return render();
+    S.role = (S.user.app_metadata && S.user.app_metadata.role) || '';
+    try { [S.rows, S.profiles] = await Promise.all([api.candidates(), api.profiles()]); } catch (e) { toast(errMsg(e)); }
+    S.name = profName(S.user.id) || S.user.email;
+    const p = new URLSearchParams(location.search); if (p.get('view') === 'board') S.view = 'board';
+    render();
+  }
+
+  if (api && api.onAuth) api.onAuth((ev) => { if (ev === 'PASSWORD_RECOVERY') { S.recovery = true; render(); } });
+  if (/type=(invite|recovery)/.test(location.hash)) S.recovery = true;
+  window.VidrioCRM = { nextMondayCall, callTime, STAGES };
+  if (api) boot().catch(() => render()); else render();
+})();
