@@ -54,6 +54,7 @@
       async notes(id) { return ok(await sb.from('candidate_notes').select('*').eq('candidate_id', id).order('created_at', { ascending: false })); },
       async addNote(id, body) { return ok(await sb.from('candidate_notes').insert({ candidate_id: id, body }).select().single()); },
       async handOff(id) { return ok(await sb.rpc('hand_off_to_onboarding', { p_candidate_id: id })); },
+      async rephub(body) { const r = await sb.functions.invoke('rephub-invite', { body }); if (r.error) { let m = 'Request failed'; try { m = (await r.error.context.json()).message || m; } catch (_) {} throw new Error(m); } return r.data; },
       async admin(body) { const r = await sb.functions.invoke('admin-users', { body }); if (r.error) { let m = 'Request failed'; try { m = (await r.error.context.json()).message || m; } catch (_) {} throw new Error(m); } return r.data; },
       onAuth(cb) { sb.auth.onAuthStateChange((ev, s) => cb(ev, s)); },
     };
@@ -139,7 +140,7 @@
         '<td class="contact">' + contact(r) + '</td><td>' + stageSel(r) + '</td>' +
         '<td><span class="mono">' + esc(callTime(r.timezone)) + '</span> ' + callBadge(r) + (r.next_call_date ? '<div class="muted">' + esc(fmtDate(r.next_call_date)) + '</div>' : '') + '</td>' +
         '<td>' + esc(r.target_market || '') + (r.target_start_date ? '<div class="muted">start ' + esc(fmtDate(r.target_start_date)) + '</div>' : '') + '</td><td>' + esc(r.lead_source || '') + '</td>' +
-        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td><td><span class="badge">' + esc(r.onboarding_status) + '</span></td></tr>').join('') +
+        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td><td><span class="badge">' + esc(r.onboarding_status) + '</span>' + (r.rephub_user_id ? ' <span class="badge ok" title="Rep Hub ' + esc(r.rephub_username) + '">Rep Hub</span>' : '') + '</td></tr>').join('') +
       '</tbody></table></div>';
   }
 
@@ -223,6 +224,40 @@
     } catch (e) { $('#ul', o).textContent = errMsg(e); }
   }
 
+  // ---------- Rep Hub invite (rephub-invite Edge Function; server checks admin or assigned recruiter) ----------
+  const canInvite = (r) => isAdmin() || (r.assigned_recruiter && r.assigned_recruiter === S.user.id);
+  function rephubHtml(r) {
+    const allowed = canInvite(r);
+    const who = allowed ? '' : '<p class="note">Only the assigned recruiter or an admin can send this invite.</p>';
+    if (!r.rephub_user_id) {
+      return '<h4>Rep Hub</h4><p class="muted">Creates their Rep Hub login (username first.last, temporary password) and emails them their sign-in details and the next step: finishing onboarding.</p>' +
+        (r.email ? '' : '<p class="note">Add an email address and save before sending the invite.</p>') + who +
+        '<button type="button" class="btn" id="rhinvite"' + (allowed && r.email ? '' : ' disabled') + '>Send Rep Hub invite</button>';
+    }
+    const sent = r.rephub_invite_sent_at || r.rephub_invited_at;
+    return '<h4>Rep Hub</h4><p><span class="badge ok">Invite sent ' + esc(fmtDate(sent)) + '</span> ' +
+      '<button type="button" class="btn sm ghost" id="rhresend"' + (allowed ? '' : ' disabled') + '>Resend email</button></p>' +
+      '<div class="grid2"><div><label>Username</label><div class="mono">' + esc(r.rephub_username || '') + '</div></div><div><label>Rep Hub user ID</label><div class="mono">' + esc(r.rephub_user_id) + '</div></div></div>' +
+      (r.rephub_onboarding_url ? '<p><a href="' + esc(r.rephub_onboarding_url) + '" target="_blank" rel="noopener">Open onboarding (admin) ↗</a></p>' : '') +
+      '<p class="muted">First invited ' + esc(fmtDT(r.rephub_invited_at)) + (r.rephub_invite_sent_at && r.rephub_invite_sent_at !== r.rephub_invited_at ? ' · last email ' + esc(fmtDT(r.rephub_invite_sent_at)) : '') + '. Resend only re-sends the welcome email.</p>' + who;
+  }
+  function wireRephub(o, r) {
+    const box = $('#rephub', o); if (!box) return;
+    const go = async (action, btn) => {
+      if (action === 'invite' && !confirm('Create a Rep Hub login for ' + r.full_name + ' and email their sign-in details to ' + r.email + '?')) return;
+      if (action === 'resend' && !confirm('Re-send the Rep Hub welcome email to ' + r.email + '?')) return;
+      btn.disabled = true; btn.textContent = action === 'invite' ? 'Sending…' : 'Re-sending…';
+      try {
+        const res = await api.rephub({ candidate_id: r.id, action });
+        if (res.candidate) Object.assign(r, res.candidate);
+        toast(res.test ? 'Test invite done (test address, nothing emailed)' : res.created ? 'Rep Hub account created and invite emailed' : res.email_sent ? 'Welcome email sent' : 'Linked to Rep Hub');
+        box.innerHTML = rephubHtml(r); wireRephub(o, r); render();
+      } catch (e) { toast(errMsg(e)); box.innerHTML = rephubHtml(r); wireRephub(o, r); }
+    };
+    const i = $('#rhinvite', o); i && i.addEventListener('click', () => go('invite', i));
+    const s = $('#rhresend', o); s && s.addEventListener('click', () => go('resend', s));
+  }
+
   async function openDrawer(id, focusHandoff) {
     const r = id ? S.rows.find((x) => x.id === id) : { full_name: '', timezone: 'PT', stage: 'New / Uncontacted', onboarding_status: 'Not Started', call_confirmed: false, call_attended: false, assigned_recruiter: S.user.id, applied_date: isoDate(new Date()) };
     const recruiters = S.profiles.filter((p) => p.active !== false);
@@ -240,6 +275,7 @@
       '<label class="check"><input type="checkbox" name="call_confirmed"' + (r.call_confirmed ? ' checked' : '') + '> Call confirmed</label><label class="check"><input type="checkbox" name="call_attended"' + (r.call_attended ? ' checked' : '') + '> Call attended</label></div></div>' +
       '<div class="section"><h4>Onboarding handoff</h4><p>Status: ' + (isAdmin() ? '<select name="onboarding_status" class="inline">' + opts(ONB, r.onboarding_status) + '</select>' : '<span class="badge" title="Only an admin can change this">' + esc(r.onboarding_status) + ' 🔒</span>') +
       (r.ready_for_onboarding_at ? ' · ready since ' + esc(fmtDT(r.ready_for_onboarding_at)) : '') + '</p>' + (id ? '<button type="button" class="btn" id="handoff">Hand Off to Onboarding</button>' : '') + '</div>' +
+      (id ? '<div class="section" id="rephub">' + rephubHtml(r) + '</div>' : '') +
       '<div class="actions"><button class="btn" type="submit">' + (id ? 'Save changes' : 'Add candidate') + '</button><button class="btn ghost" type="button" id="close">Close</button></div></form>' +
       (id ? '<div class="section"><h4>Notes</h4><form id="nf"><textarea name="body" placeholder="Add a timestamped note…" required maxlength="5000"></textarea><button class="btn sm" type="submit">Add note</button></form><ul class="notes" id="notes"><li class="muted">Loading…</li></ul></div>' : '') + '</aside>';
     o.addEventListener('click', (e) => { if (e.target === o) o.remove(); });
@@ -262,6 +298,7 @@
       if (!p.target_market || !p.target_start_date) { toast('Fill in Target market and Target start date first'); ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus(); return; }
       try { const u = await api.update(id, { target_market: p.target_market, target_start_date: p.target_start_date }); Object.assign(r, u); } catch (err) { return toast(errMsg(err)); }
       if (await handOff(id)) { o.remove(); openDrawer(id); } });
+    wireRephub(o, r);
     if (focusHandoff) ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus();
     const loadNotes = async () => { try { const n = await api.notes(id);
       $('#notes', o).innerHTML = n.length ? n.map((x) => '<li class="' + esc(x.kind) + '"><div class="when">' + esc(fmtDT(x.created_at)) + ' · ' + esc(x.author_name || '') + '</div>' + esc(x.body) + '</li>').join('') : '<li class="muted">No notes yet.</li>'; } catch (e) { $('#notes', o).textContent = errMsg(e); } };
@@ -279,6 +316,7 @@
     S.name = profName(S.user.id) || S.user.email;
     const p = new URLSearchParams(location.search); if (p.get('view') === 'board') S.view = 'board';
     render();
+    if (DEMO && p.get('open')) { const mine = S.rows.filter((x) => isAdmin() || x.assigned_recruiter === S.user.id); const row = (p.get('open') === 'other' ? S.rows.find((x) => x.assigned_recruiter !== S.user.id) : mine[Number(p.get('open')) || 0]); if (row) { if (p.get('rh') === '1') await api.rephub({ candidate_id: row.id, action: 'invite' }).then((x) => Object.assign(row, x.candidate)).catch(() => {}); openDrawer(row.id); const d = document.querySelector('.drawer'); const s = document.querySelector('#rephub'); if (d && s) d.scrollTop = s.offsetTop - 80; } }
   }
 
   if (api && api.onAuth) api.onAuth((ev) => { if (ev === 'PASSWORD_RECOVERY') { S.recovery = true; render(); } });
