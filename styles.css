@@ -65,3 +65,10 @@ td select.stage{width:auto;padding:4px 6px;font-size:12px}.contact a{display:blo
 .badge.bad{background:#FBE3E3;color:#A32020}
 .dsi-bg{margin:8px 0}.dsi-bg label{display:block;font-size:12px;color:var(--muted)}
 .dsi-prov table{font-size:13px}
+/* Keep the candidate name visible while the wide table is scrolled sideways on a phone */
+@media (max-width:720px){
+.tablewrap td:first-child,.tablewrap th:first-child{position:sticky;left:0;z-index:1;background:#fff}
+.tablewrap th:first-child{background:var(--surface);z-index:2}
+.tablewrap td:nth-child(2),.tablewrap th:nth-child(2){position:sticky;left:34px;z-index:1;background:#fff;box-shadow:2px 0 0 var(--rule)}
+.tablewrap th:nth-child(2){background:var(--surface);z-index:2}
+}

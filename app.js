@@ -341,8 +341,11 @@
     const ho = $('#handoff', o);
     ho.addEventListener('click', async () => { const p = collect();
       if (!p.target_market || !p.target_start_date) { toast('Fill in Target market and Target start date first'); ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus(); return; }
-      try { const u = await api.update(id, { target_market: p.target_market, target_start_date: p.target_start_date }); Object.assign(r, u); } catch (err) { return toast(errMsg(err)); }
-      if (await handOff(id)) { o.remove(); openDrawer(id); } });
+      // Save everything typed in the drawer (assigned recruiter, stage-independent fields), not just market + start date.
+      const patch = Object.assign({}, p); if (!patch.assigned_recruiter && !isAdmin()) patch.assigned_recruiter = S.user.id; // recruiter handing off an unassigned recruit takes it
+      if (!isAdmin()) delete patch.onboarding_status;
+      try { const u = await api.update(id, patch); Object.assign(r, u, { assigned_recruiter_name: profName(u.assigned_recruiter) }); } catch (err) { return toast(errMsg(err)); }
+      if (await handOff(id)) { o.remove(); try { S.rows = await api.candidates(); } catch (e) {} render(); openDrawer(id); } });
     wireRephub(o, r);
     if (focusHandoff) ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus();
     const loadNotes = async () => { try { const n = await api.notes(id);
@@ -368,5 +371,15 @@
   if (api && api.onAuth) api.onAuth((ev) => { if (ev === 'PASSWORD_RECOVERY') { S.recovery = true; render(); } });
   if (/type=(invite|recovery)/.test(location.hash)) S.recovery = true;
   window.VidrioCRM = { nextMondayCall, callTime, STAGES };
+  // Re-load the list when the page comes back (phone browsers restore a stale page from memory, and new website applicants
+  // or changes made elsewhere would otherwise be missing until a manual reload).
+  async function refreshRows() {
+    if (!api || DEMO || !S.user || S.recovery) return;
+    try { const rows = await api.candidates(); S.rows = rows; try { setOnb(api.onboarding ? await api.onboarding() : {}); } catch (e) {} if (!document.querySelector('.overlay')) render(); } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshRows(); });
+  window.addEventListener('pageshow', (e) => { if (e.persisted) refreshRows(); });
+  window.addEventListener('focus', () => refreshRows());
+
   if (api) boot().catch(() => render()); else render();
 })();
