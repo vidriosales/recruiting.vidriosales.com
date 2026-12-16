@@ -47,6 +47,16 @@
       async reset(email) { return ok(await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname })); },
       async setPassword(password) { return ok(await sb.auth.updateUser({ password })); },
       async candidates() { return ok(await sb.from('candidate_board').select('*').order('created_at', { ascending: false }).limit(1000)); },
+      // DSI Gem onboarding progress (read-only; if the tables are not there yet, show the empty state)
+      async onboarding() {
+        const [p, d, v] = await Promise.all([
+          sb.from('recruit_onboarding_progress').select('*').limit(5000),
+          sb.from('recruit_dsi_onboarding').select('*').limit(5000),
+          sb.from('recruit_dsi_providers').select('*').order('provider').limit(20000),
+        ]);
+        if (p.error || d.error || v.error) return { progress: [], dsi: [], providers: [] };
+        return { progress: p.data || [], dsi: d.data || [], providers: v.data || [] };
+      },
       async profiles() { return ok(await sb.from('profiles').select('id, full_name, email, role, active').order('full_name')); },
       async update(id, patch) { return ok(await sb.from('candidates').update(patch).eq('id', id).select().single()); },
       async create(row) { return ok(await sb.from('candidates').insert(row).select().single()); },
@@ -64,7 +74,39 @@
   const api = DEMO ? window.VidrioMock.api() : (CFG.supabaseUrl && CFG.supabaseKey ? supabaseApi() : null);
 
   // ---------- state ----------
-  const S = { user: null, role: '', name: '', rows: [], profiles: [], view: 'table', scope: 'all', f: { stage: '', market: '', source: '', monday: false, q: '' }, sel: new Set(), recovery: false };
+  const S = { user: null, role: '', name: '', rows: [], profiles: [], onb: { progress: {}, dsi: {}, providers: {}, synced: null }, view: 'table', scope: 'all', f: { stage: '', market: '', source: '', monday: false, q: '', onb: '' }, sel: new Set(), recovery: false };
+  const ONB_PROGRESS = [['no_data', 'No DSI data yet'], ['not_started', 'Not started'], ['in_progress', 'In progress'], ['bg_passed', 'Background passed'], ['needs_attention', 'Needs attention'], ['registered', 'Registered']];
+  const onbLabel = (k) => (ONB_PROGRESS.find((x) => x[0] === k) || [k, k])[1];
+  const prog = (id) => S.onb.progress[id] || null;
+  const progKey = (id) => { const p = prog(id); return p && p.has_dsi ? p.progress_status : 'no_data'; };
+  function setOnb(o) {
+    const idx = { progress: {}, dsi: {}, providers: {}, synced: null };
+    (o.progress || []).forEach((x) => { idx.progress[x.candidate_id] = x; if (x.dsi_last_synced_at && (!idx.synced || x.dsi_last_synced_at > idx.synced)) idx.synced = x.dsi_last_synced_at; });
+    (o.dsi || []).forEach((x) => { idx.dsi[x.candidate_id] = x; });
+    (o.providers || []).forEach((x) => { (idx.providers[x.candidate_id] = idx.providers[x.candidate_id] || []).push(x); });
+    S.onb = idx;
+  }
+  const onbBadge = (id) => { const k = progKey(id); const cls = k === 'registered' || k === 'bg_passed' ? ' ok' : k === 'needs_attention' ? ' bad' : k === 'in_progress' ? ' warn' : ''; return '<span class="badge' + cls + '">' + esc(onbLabel(k)) + '</span>'; };
+  function onbBar(id) {
+    const p = prog(id); if (!p || !p.has_dsi || !p.steps_total) return '';
+    const pct = Math.round(100 * (p.steps_done || 0) / p.steps_total);
+    return '<div class="obar" title="' + esc((p.steps_done || 0) + ' of ' + p.steps_total + ': background check, drug screen, providers registered') + '"><span style="width:' + pct + '%"></span></div><span class="muted obar-t">' + esc((p.steps_done || 0) + '/' + p.steps_total) + '</span>';
+  }
+  const stCls = (v) => { v = String(v || '').toLowerCase(); return /pass|approv|registered|received|waived/.test(v) ? ' ok' : /fail|invalid|reject|terminat/.test(v) ? ' bad' : v ? ' warn' : ''; };
+  const yn = (b) => (b === true ? '<span class="badge ok">Yes</span>' : b === false ? '<span class="badge">No</span>' : '<span class="muted">—</span>');
+  function dsiHtml(id) {
+    const d = S.onb.dsi[id];
+    if (!d) return '<h4>DSI Gem onboarding</h4><p class="muted">No DSI Gem onboarding data for this recruit yet.' + (S.onb.synced ? ' Last DSI Gem sync: ' + esc(fmtDT(S.onb.synced)) + '.' : ' Nothing has been synced from DSI Gem yet.') + '</p>';
+    const pv = S.onb.providers[id] || [];
+    return '<h4>DSI Gem onboarding</h4><div class="orow">' + onbBadge(id) + onbBar(id) + '</div>' +
+      '<div class="grid2 dsi-bg"><div><label>Background check</label><div><span class="badge' + stCls(d.bg_status) + '">' + esc(d.bg_status || 'Not started') + '</span></div></div>' +
+      '<div><label>Drug screen</label><div><span class="badge' + stCls(d.drug_status) + '">' + esc(d.drug_status || 'Not started') + '</span></div></div>' +
+      '<div><label>Date sent</label><div>' + esc(d.bg_date_sent || '—') + '</div></div><div><label>Date completed</label><div>' + esc(d.bg_date_completed || '—') + '</div></div></div>' +
+      (pv.length ? '<div class="tablewrap dsi-prov"><table><thead><tr><th>Provider</th><th>Stage</th><th>UID received</th><th>Compliance</th><th>UID requested</th></tr></thead><tbody>' +
+        pv.map((x) => '<tr><td>' + esc(x.provider) + '</td><td><span class="badge' + stCls(x.stage) + '">' + esc(x.stage || '—') + '</span></td><td>' + yn(x.uid_received) + '</td><td>' + (x.compliance ? '<span class="badge' + stCls(x.compliance) + '">' + esc(x.compliance) + '</span>' : '<span class="muted">—</span>') + '</td><td>' + esc(x.uid_requested_date || '—') + '</td></tr>').join('') +
+        '</tbody></table></div>' : '<p class="muted">No provider onboarding rows in DSI Gem yet.</p>') +
+      '<p class="muted">DSI last synced ' + esc(fmtDT(d.last_synced_at)) + (d.dsi_modified ? ' · DSI record modified ' + esc(d.dsi_modified) : '') + (d.dsi_records_merged > 1 ? ' · ' + esc(d.dsi_records_merged) + ' DSI records merged' : '') + '</p>';
+  }
   const isAdmin = () => S.role === 'admin';
   const profName = (id) => (S.profiles.find((p) => p.id === id) || {}).full_name || '';
 
@@ -102,7 +144,7 @@
     const f = S.f; const q = f.q.toLowerCase(); const mon = nextMondayDate();
     return S.rows.filter((r) => (S.scope === 'mine' ? r.assigned_recruiter === S.user.id : true)
       && (!f.stage || r.stage === f.stage) && (!f.market || r.target_market === f.market) && (!f.source || r.lead_source === f.source)
-      && (!f.monday || r.next_call_date === mon || ((r.stage === 'Invited to Opportunity Call' || r.stage === 'Confirmed for Call') && (!r.next_call_date || r.next_call_date >= isoDate(new Date()))))
+      && (!f.onb || progKey(r.id) === f.onb) && (!f.monday || r.next_call_date === mon || ((r.stage === 'Invited to Opportunity Call' || r.stage === 'Confirmed for Call') && (!r.next_call_date || r.next_call_date >= isoDate(new Date()))))
       && (!q || [r.full_name, r.phone, r.email, r.indeed_relay_email, r.location, r.target_market].some((v) => v && String(v).toLowerCase().includes(q))));
   }
 
@@ -126,6 +168,7 @@
       '<div class="seg"><button data-scope="mine" class="' + (S.scope === 'mine' ? 'on' : '') + '">My Recruits</button><button data-scope="all" class="' + (S.scope === 'all' ? 'on' : '') + '">All Recruits</button></div>' +
       '<input type="search" id="q" placeholder="Search name, phone, email, location" value="' + esc(S.f.q) + '">' +
       '<select id="fstage">' + opts(STAGES, S.f.stage, 'All stages') + '</select><select id="fmarket">' + opts(markets, S.f.market, 'All markets') + '</select><select id="fsource">' + opts(SOURCES, S.f.source, 'All sources') + '</select>' +
+      '<select id="fonb" aria-label="Onboarding progress">' + '<option value="">All onboarding</option>' + ONB_PROGRESS.map((x) => '<option value="' + x[0] + '"' + (S.f.onb === x[0] ? ' selected' : '') + '>' + esc(x[1]) + '</option>').join('') + '</select>' +
       '<label class="check"><input type="checkbox" id="fmon"' + (S.f.monday ? ' checked' : '') + '> Upcoming Monday call</label><button class="btn sm" id="add">+ Add candidate</button><span class="muted">' + rows.length + ' shown</span></section>' +
       (S.view === 'table' ? tableHtml(rows) : boardHtml(rows)) + '</main>';
     wire(root);
@@ -140,7 +183,7 @@
         '<td class="contact">' + contact(r) + '</td><td>' + stageSel(r) + '</td>' +
         '<td><span class="mono">' + esc(callTime(r.timezone)) + '</span> ' + callBadge(r) + (r.next_call_date ? '<div class="muted">' + esc(fmtDate(r.next_call_date)) + '</div>' : '') + '</td>' +
         '<td>' + esc(r.target_market || '') + (r.target_start_date ? '<div class="muted">start ' + esc(fmtDate(r.target_start_date)) + '</div>' : '') + '</td><td>' + esc(r.lead_source || '') + '</td>' +
-        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td><td><span class="badge">' + esc(r.onboarding_status) + '</span>' + (r.rephub_user_id ? ' <span class="badge ok" title="Rep Hub ' + esc(r.rephub_username) + '">Rep Hub</span>' : '') + '</td></tr>').join('') +
+        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td><td><span class="badge" title="Onboarding status">' + esc(r.onboarding_status) + '</span>' + (r.rephub_user_id ? ' <span class="badge ok" title="Rep Hub ' + esc(r.rephub_username) + '">Rep Hub</span>' : '') + '<div class="orow">' + onbBadge(r.id) + onbBar(r.id) + '</div></td></tr>').join('') +
       '</tbody></table></div>';
   }
 
@@ -149,7 +192,7 @@
       return '<div class="col"><h3><span>' + esc(s) + '</span><span class="mono muted">' + list.length + '</span></h3>' + list.map((r) =>
         '<div class="kcard"><div class="name" data-open="' + esc(r.id) + '">' + esc(r.full_name) + '</div><div class="meta">' + esc([r.location, r.target_market && '→ ' + r.target_market].filter(Boolean).join(' ')) + '</div>' +
         '<div class="meta mono">Mon call ' + esc(callTime(r.timezone)) + ' ' + callBadge(r) + '</div><div class="contact">' + contact(r) + '</div>' +
-        '<div class="row">' + stageSel(r) + '<span class="muted">' + esc((r.assigned_recruiter_name || profName(r.assigned_recruiter) || '').split(' ')[0]) + '</span></div></div>').join('') + '</div>'; }).join('') + '</div>';
+        '<div class="orow">' + onbBadge(r.id) + onbBar(r.id) + '</div><div class="row">' + stageSel(r) + '<span class="muted">' + esc((r.assigned_recruiter_name || profName(r.assigned_recruiter) || '').split(' ')[0]) + '</span></div></div>').join('') + '</div>'; }).join('') + '</div>';
   }
 
   function wire(root) {
@@ -162,6 +205,7 @@
     $('#fmarket').addEventListener('change', (e) => { S.f.market = e.target.value; render(); });
     $('#fsource').addEventListener('change', (e) => { S.f.source = e.target.value; render(); });
     $('#fmon').addEventListener('change', (e) => { S.f.monday = e.target.checked; render(); });
+    $('#fonb') && $('#fonb').addEventListener('change', (e) => { S.f.onb = e.target.value; render(); });
     $('#add').addEventListener('click', () => openDrawer(null));
     root.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', () => openDrawer(el.dataset.open)));
     root.querySelectorAll('select[data-stage]').forEach((sel) => sel.addEventListener('change', () => moveStage(sel.dataset.stage, sel.value)));
@@ -275,6 +319,7 @@
       '<label class="check"><input type="checkbox" name="call_confirmed"' + (r.call_confirmed ? ' checked' : '') + '> Call confirmed</label><label class="check"><input type="checkbox" name="call_attended"' + (r.call_attended ? ' checked' : '') + '> Call attended</label></div></div>' +
       '<div class="section"><h4>Onboarding handoff</h4><p>Status: ' + (isAdmin() ? '<select name="onboarding_status" class="inline">' + opts(ONB, r.onboarding_status) + '</select>' : '<span class="badge" title="Only an admin can change this">' + esc(r.onboarding_status) + ' 🔒</span>') +
       (r.ready_for_onboarding_at ? ' · ready since ' + esc(fmtDT(r.ready_for_onboarding_at)) : '') + '</p>' + (id ? '<button type="button" class="btn" id="handoff">Hand Off to Onboarding</button>' : '') + '</div>' +
+      (id ? '<div class="section" id="dsionb">' + dsiHtml(id) + '</div>' : '') +
       (id ? '<div class="section" id="rephub">' + rephubHtml(r) + '</div>' : '') +
       '<div class="actions"><button class="btn" type="submit">' + (id ? 'Save changes' : 'Add candidate') + '</button><button class="btn ghost" type="button" id="close">Close</button></div></form>' +
       (id ? '<div class="section"><h4>Notes</h4><form id="nf"><textarea name="body" placeholder="Add a timestamped note…" required maxlength="5000"></textarea><button class="btn sm" type="submit">Add note</button></form><ul class="notes" id="notes"><li class="muted">Loading…</li></ul></div>' : '') + '</aside>';
@@ -312,7 +357,8 @@
     S.user = s ? s.user : null;
     if (!S.user) return render();
     S.role = (S.user.app_metadata && S.user.app_metadata.role) || '';
-    try { [S.rows, S.profiles] = await Promise.all([api.candidates(), api.profiles()]); } catch (e) { toast(errMsg(e)); }
+    try { [S.rows, S.profiles] = await Promise.all([api.candidates(), api.profiles()]);
+    try { setOnb(api.onboarding ? await api.onboarding() : {}); } catch (e) { setOnb({}); } } catch (e) { toast(errMsg(e)); }
     S.name = profName(S.user.id) || S.user.email;
     const p = new URLSearchParams(location.search); if (p.get('view') === 'board') S.view = 'board';
     render();

@@ -57,3 +57,11 @@ td select.stage{width:auto;padding:4px 6px;font-size:12px}.contact a{display:blo
 .demo-banner{background:#FFE28A;color:#000;text-align:center;font-weight:700;padding:6px;font-size:12px;letter-spacing:.05em}
 @media (max-width:720px){main{padding:10px}header.top{padding:8px 12px}header.top .brand small{display:none}.grid2{grid-template-columns:1fr}
 .toolbar input[type=search]{min-width:100%}.board{grid-auto-columns:85vw}.callbar{font-size:13px}.who .email{display:none}}
+/* DSI Gem onboarding progress */
+.orow{display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap}
+.obar{width:64px;height:6px;border-radius:999px;background:var(--surface,#e6e8ee);overflow:hidden;display:inline-block}
+.obar span{display:block;height:100%;background:var(--ok,#2e8b57)}
+.obar-t{font-size:11px}
+.badge.bad{background:#FBE3E3;color:#A32020}
+.dsi-bg{margin:8px 0}.dsi-bg label{display:block;font-size:12px;color:var(--muted)}
+.dsi-prov table{font-size:13px}
