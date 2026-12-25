@@ -12,6 +12,7 @@
   const $ = (sel, el) => (el || document).querySelector(sel);
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const opts = (list, cur, blank) => (blank ? '<option value="">' + esc(blank) + '</option>' : '') + list.map((s) => '<option' + (s === cur ? ' selected' : '') + '>' + esc(s) + '</option>').join('');
+  const kvOpts = (pairs, cur, blank) => (blank ? '<option value="">' + esc(blank) + '</option>' : '') + pairs.map((p) => '<option value="' + esc(p[0]) + '"' + (p[0] === cur ? ' selected' : '') + '>' + esc(p[1]) + '</option>').join('');
   const toast = (m) => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2800); };
   const errMsg = (e) => { const m = (e && (e.message || e.error_description)) || 'Something went wrong'; return /onboarding_status/.test(m) ? 'Only an admin can change onboarding status.' : /row-level security|permission denied/.test(m) ? 'You do not have permission to do that.' : m; };
 
@@ -47,15 +48,22 @@
       async reset(email) { return ok(await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname })); },
       async setPassword(password) { return ok(await sb.auth.updateUser({ password })); },
       async candidates() { return ok(await sb.from('candidate_board').select('*').order('created_at', { ascending: false }).limit(1000)); },
-      // DSI Gem onboarding progress (read-only; if the tables are not there yet, show the empty state)
       async onboarding() {
-        const [p, d, v] = await Promise.all([
-          sb.from('recruit_onboarding_progress').select('*').limit(5000),
+        const [s, c, d, v] = await Promise.all([
+          sb.from('recruit_onboarding_summary').select('*').limit(5000),
+          sb.from('recruit_onboarding_checklist').select('*').limit(5000),
           sb.from('recruit_dsi_onboarding').select('*').limit(5000),
           sb.from('recruit_dsi_providers').select('*').order('provider').limit(20000),
         ]);
-        if (p.error || d.error || v.error) return { progress: [], dsi: [], providers: [] };
-        return { progress: p.data || [], dsi: d.data || [], providers: v.data || [] };
+        if (s.error) {
+          const p = await sb.from('recruit_onboarding_progress').select('*').limit(5000);
+          return { summary: p.data || [], checklist: [], dsi: d.data || [], providers: v.data || [] };
+        }
+        return { summary: s.data || [], checklist: c.data || [], dsi: d.data || [], providers: v.data || [] };
+      },
+      async saveChecklist(candidateId, patch) {
+        const row = Object.assign({ candidate_id: candidateId }, patch);
+        return ok(await sb.from('recruit_onboarding_checklist').upsert(row, { onConflict: 'candidate_id' }).select().single());
       },
       async profiles() { return ok(await sb.from('profiles').select('id, full_name, email, role, active').order('full_name')); },
       async update(id, patch) { return ok(await sb.from('candidates').update(patch).eq('id', id).select().single()); },
@@ -74,31 +82,153 @@
   const api = DEMO ? window.VidrioMock.api() : (CFG.supabaseUrl && CFG.supabaseKey ? supabaseApi() : null);
 
   // ---------- state ----------
-  const S = { user: null, role: '', name: '', rows: [], profiles: [], onb: { progress: {}, dsi: {}, providers: {}, synced: null }, view: 'table', scope: 'all', f: { stage: '', market: '', source: '', monday: false, q: '', onb: '' }, sel: new Set(), recovery: false };
-  const ONB_PROGRESS = [['no_data', 'No DSI data yet'], ['not_started', 'Not started'], ['in_progress', 'In progress'], ['bg_passed', 'Background passed'], ['needs_attention', 'Needs attention'], ['registered', 'Registered']];
-  const onbLabel = (k) => (ONB_PROGRESS.find((x) => x[0] === k) || [k, k])[1];
-  const prog = (id) => S.onb.progress[id] || null;
-  const progKey = (id) => { const p = prog(id); return p && p.has_dsi ? p.progress_status : 'no_data'; };
+  const S = { user: null, role: '', name: '', rows: [], profiles: [], onb: { summary: {}, checklist: {}, dsi: {}, providers: {}, synced: null }, view: 'table', scope: 'all', f: { stage: '', market: '', source: '', monday: false, q: '', onb: '', bass: '' }, sel: new Set(), recovery: false };
+
+  const ONB_STATUSES = [
+    ['not_started', 'Not Started'],
+    ['rephub_invited', 'Rep Hub Invited'],
+    ['forms_submitted', 'Forms Submitted'],
+    ['bg_drug_pending', 'BG / Drug Check'],
+    ['awaiting_bass', 'Awaiting BASS Login'],
+    ['bass_received', 'BASS Login Received'],
+    ['ready_to_sell', 'Ready to Sell'],
+    ['needs_attention', 'Needs Attention'],
+  ];
+  const BASS_STATUSES = [
+    ['received', 'BASS: Received'],
+    ['requested', 'BASS: Requested'],
+    ['not_started', 'BASS: Not Started'],
+  ];
+  const BG_OPTS = [['not_started', 'Not Started'], ['pending', 'Pending / In Progress'], ['complete', 'Passed / Complete'], ['needs_attention', 'Needs Attention']];
+  const CRED_OPTS = [['not_started', 'Not Requested'], ['requested', 'Requested'], ['received', 'Issued / Received']];
+  const BASS_OPTS = [['not_started', 'Not Requested'], ['requested', 'Requested'], ['received', 'Login Received']];
+  const BADGE_OPTS = [['not_started', 'Not Started'], ['generated', 'Generated'], ['sent_to_print', 'Sent to Print']];
+
+  const onbLabel = (k) => (ONB_STATUSES.find((x) => x[0] === k) || [k, k])[1];
+  const bassLabel = (k) => (BASS_STATUSES.find((x) => x[0] === k) || [k, k])[1];
+  const sum = (id) => S.onb.summary[id] || null;
+  const chk = (id) => S.onb.checklist[id] || null;
+  const overallKey = (id) => { const s = sum(id); return (s && s.overall_status) || 'not_started'; };
+  const bassKey = (id) => { const s = sum(id); return (s && s.bass_status) || 'not_started'; };
+
   function setOnb(o) {
-    const idx = { progress: {}, dsi: {}, providers: {}, synced: null };
-    (o.progress || []).forEach((x) => { idx.progress[x.candidate_id] = x; if (x.dsi_last_synced_at && (!idx.synced || x.dsi_last_synced_at > idx.synced)) idx.synced = x.dsi_last_synced_at; });
+    const idx = { summary: {}, checklist: {}, dsi: {}, providers: {}, synced: null };
+    (o.summary || o.progress || []).forEach((x) => { idx.summary[x.candidate_id] = x; if (x.dsi_last_synced_at && (!idx.synced || x.dsi_last_synced_at > idx.synced)) idx.synced = x.dsi_last_synced_at; });
+    (o.checklist || []).forEach((x) => { idx.checklist[x.candidate_id] = x; });
     (o.dsi || []).forEach((x) => { idx.dsi[x.candidate_id] = x; });
     (o.providers || []).forEach((x) => { (idx.providers[x.candidate_id] = idx.providers[x.candidate_id] || []).push(x); });
     S.onb = idx;
   }
-  const onbBadge = (id) => { const k = progKey(id); const cls = k === 'registered' || k === 'bg_passed' ? ' ok' : k === 'needs_attention' ? ' bad' : k === 'in_progress' ? ' warn' : ''; return '<span class="badge' + cls + '">' + esc(onbLabel(k)) + '</span>'; };
-  function onbBar(id) {
-    const p = prog(id); if (!p || !p.has_dsi || !p.steps_total) return '';
-    const pct = Math.round(100 * (p.steps_done || 0) / p.steps_total);
-    return '<div class="obar" title="' + esc((p.steps_done || 0) + ' of ' + p.steps_total + ': background check, drug screen, providers registered') + '"><span style="width:' + pct + '%"></span></div><span class="muted obar-t">' + esc((p.steps_done || 0) + '/' + p.steps_total) + '</span>';
+
+  function onbBadge(id) {
+    const k = overallKey(id);
+    const cls = k === 'ready_to_sell' ? ' done'
+      : k === 'bass_received' ? ' ok'
+      : k === 'needs_attention' ? ' bad'
+      : k === 'bg_drug_pending' || k === 'awaiting_bass' ? ' warn'
+      : k === 'rephub_invited' || k === 'forms_submitted' ? ' info'
+      : ' muted-b';
+    return '<span class="badge' + cls + '" title="Onboarding status">' + esc(onbLabel(k)) + '</span>';
   }
-  const stCls = (v) => { v = String(v || '').toLowerCase(); return /pass|approv|registered|received|waived/.test(v) ? ' ok' : /fail|invalid|reject|terminat/.test(v) ? ' bad' : v ? ' warn' : ''; };
+
+  function bassBadge(id, showId) {
+    const k = bassKey(id);
+    const s = sum(id);
+    const cls = k === 'received' ? ' ok' : k === 'requested' ? ' warn' : ' muted-b';
+    const sid = s && s.bass_sales_id ? ' <span class="mono muted" title="Brightspeed Sales ID">' + esc(s.bass_sales_id) + '</span>' : '';
+    return '<span class="badge' + cls + '" title="BASS (Brightspeed) login status">' + esc(bassLabel(k)) + '</span>' + (showId ? sid : '');
+  }
+
+  function onbBar(id) {
+    const s = sum(id);
+    const done = s && typeof s.overall_steps_done === 'number' ? s.overall_steps_done : 0;
+    const total = (s && s.overall_steps_total) || 7;
+    if (!done && overallKey(id) === 'not_started') return '';
+    const pct = Math.round(100 * done / total);
+    return '<div class="obar" title="' + esc(done + ' of ' + total + ' onboarding milestones complete') + '"><span style="width:' + pct + '%"></span></div><span class="muted obar-t">' + esc(done + '/' + total) + '</span>';
+  }
+
+  const stCls = (v) => { v = String(v || '').toLowerCase(); return /pass|approv|registered|received|waived|complete/.test(v) ? ' ok' : /fail|invalid|reject|terminat|attention/.test(v) ? ' bad' : v && v !== 'not_started' ? ' warn' : ''; };
   const yn = (b) => (b === true ? '<span class="badge ok">Yes</span>' : b === false ? '<span class="badge">No</span>' : '<span class="muted">—</span>');
+
+  function checklistHtml(r) {
+    const id = r.id;
+    const s = sum(id) || {};
+    const c = chk(id) || {};
+    const d = S.onb.dsi[id];
+    const rhDone = !!(s.rephub_invited_done || r.rephub_user_id || c.rephub_invited);
+    const formsDone = !!(s.forms_submitted_done || c.rephub_forms_submitted);
+    const bgVal = c.bg_drug_status && c.bg_drug_status !== 'not_started' ? c.bg_drug_status : (s.bg_drug_effective || 'not_started');
+    const attVal = c.att_uid_status && c.att_uid_status !== 'not_started' ? c.att_uid_status : (s.att_uid_effective || 'not_started');
+    const bassVal = c.bass_login_status && c.bass_login_status !== 'not_started' ? c.bass_login_status : (s.bass_status || 'not_started');
+    const badgeVal = c.badges_status || s.badges_effective || 'not_started';
+    const clearedDone = !!(c.cleared_to_sell || s.cleared_to_sell_done);
+
+    return '<h4>Onboarding Progress</h4>' +
+      '<div class="onb-head">' + onbBadge(id) + bassBadge(id, true) + onbBar(id) + '</div>' +
+      '<div class="onb-list">' +
+        '<div class="onb-step' + (rhDone ? ' is-done' : '') + '"><div class="onb-step-top"><label class="check"><input type="checkbox" id="chk_rephub_invited"' + (rhDone ? ' checked' : '') + '><span class="onb-num">1</span> Rep Hub invite sent</label>' +
+          (r.rephub_username ? '<span class="badge ok">' + esc(r.rephub_username) + '</span>' : '') + '</div></div>' +
+
+        '<div class="onb-step' + (formsDone ? ' is-done' : '') + '"><div class="onb-step-top"><label class="check"><input type="checkbox" id="chk_rephub_forms_submitted"' + (formsDone ? ' checked' : '') + '><span class="onb-num">2</span> Rep Hub onboarding forms submitted</label></div></div>' +
+
+        '<div class="onb-step' + (bgVal === 'complete' ? ' is-done' : '') + '"><div class="onb-step-top"><span class="onb-step-title"><span class="onb-num">3</span> Background check &amp; drug test</span>' +
+          '<select id="chk_bg_drug_status" aria-label="Background check and drug test status">' + kvOpts(BG_OPTS, bgVal) + '</select></div>' +
+          (d ? '<div class="onb-step-sub">DSI Gem: BG ' + esc(d.bg_status || '—') + ' · Drug ' + esc(d.drug_status || '—') + '</div>' : '<div class="onb-step-sub">Protection Plus background check &amp; drug screen</div>') + '</div>' +
+
+        '<div class="onb-step' + (attVal === 'received' ? ' is-done' : '') + '"><div class="onb-step-top"><span class="onb-step-title"><span class="onb-num">4</span> AT&amp;T UID</span></div>' +
+          '<div class="onb-step-controls"><select id="chk_att_uid_status" aria-label="AT&T UID status">' + kvOpts(CRED_OPTS, attVal) + '</select>' +
+          '<input type="text" id="chk_att_uid" placeholder="AT&amp;T UID (optional)" maxlength="60" value="' + esc(c.att_uid || s.att_uid || '') + '"></div></div>' +
+
+        '<div class="onb-step bass-row' + (bassVal === 'received' ? ' is-done' : '') + '"><div class="onb-step-top"><span class="onb-step-title"><span class="onb-num">5</span> BASS / Brightspeed Login</span>' + bassBadge(id, false) + '</div>' +
+          '<div class="onb-step-controls"><select id="chk_bass_login_status" aria-label="BASS login status">' + kvOpts(BASS_OPTS, bassVal) + '</select>' +
+          '<input type="text" id="chk_bass_sales_id" placeholder="Brightspeed Sales ID (optional)" maxlength="60" value="' + esc(c.bass_sales_id || s.bass_sales_id || '') + '"></div>' +
+          '<div class="onb-step-sub">Track whether they have received their BASS login credentials.</div></div>' +
+
+        '<div class="onb-step' + (badgeVal === 'sent_to_print' ? ' is-done' : '') + '"><div class="onb-step-top"><span class="onb-step-title"><span class="onb-num">6</span> Sales Badges</span>' +
+          '<select id="chk_badges_status" aria-label="Badges status">' + kvOpts(BADGE_OPTS, badgeVal) + '</select></div></div>' +
+
+        '<div class="onb-step' + (clearedDone ? ' is-done' : '') + '"><div class="onb-step-top"><label class="check"><input type="checkbox" id="chk_cleared_to_sell"' + (clearedDone ? ' checked' : '') + '><span class="onb-num">7</span> Cleared to Sell</label></div></div>' +
+      '</div>' +
+      '<button type="button" class="btn sm" id="savechk">Save onboarding progress</button>' +
+      (s.checklist_updated_at ? ' <span class="muted" style="font-size:12px">Updated ' + esc(fmtDT(s.checklist_updated_at)) + '</span>' : '');
+  }
+
+  function wireChecklist(o, r) {
+    const box = $('#onbchk', o); if (!box) return;
+    const btn = $('#savechk', o);
+    btn && btn.addEventListener('click', async () => {
+      btn.disabled = true; btn.textContent = 'Saving…';
+      try {
+        const patch = {
+          rephub_invited: $('#chk_rephub_invited', o).checked,
+          rephub_forms_submitted: $('#chk_rephub_forms_submitted', o).checked,
+          bg_drug_status: $('#chk_bg_drug_status', o).value,
+          att_uid_status: $('#chk_att_uid_status', o).value,
+          att_uid: $('#chk_att_uid', o).value.trim() || null,
+          bass_login_status: $('#chk_bass_login_status', o).value,
+          bass_sales_id: $('#chk_bass_sales_id', o).value.trim() || null,
+          badges_status: $('#chk_badges_status', o).value,
+          cleared_to_sell: $('#chk_cleared_to_sell', o).checked,
+        };
+        await api.saveChecklist(r.id, patch);
+        setOnb(await api.onboarding());
+        box.innerHTML = checklistHtml(r);
+        wireChecklist(o, r);
+        render();
+        toast('Onboarding progress saved');
+      } catch (e) {
+        toast(errMsg(e));
+        btn.disabled = false; btn.textContent = 'Save onboarding progress';
+      }
+    });
+  }
+
   function dsiHtml(id) {
     const d = S.onb.dsi[id];
-    if (!d) return '<h4>DSI Gem onboarding</h4><p class="muted">No DSI Gem onboarding data for this recruit yet.' + (S.onb.synced ? ' Last DSI Gem sync: ' + esc(fmtDT(S.onb.synced)) + '.' : ' Nothing has been synced from DSI Gem yet.') + '</p>';
+    if (!d) return '<h4>DSI Gem sync</h4><p class="muted">No DSI Gem record matched yet.' + (S.onb.synced ? ' Last DSI Gem sync: ' + esc(fmtDT(S.onb.synced)) + '.' : '') + '</p>';
     const pv = S.onb.providers[id] || [];
-    return '<h4>DSI Gem onboarding</h4><div class="orow">' + onbBadge(id) + onbBar(id) + '</div>' +
+    return '<h4>DSI Gem sync</h4>' +
       '<div class="grid2 dsi-bg"><div><label>Background check</label><div><span class="badge' + stCls(d.bg_status) + '">' + esc(d.bg_status || 'Not started') + '</span></div></div>' +
       '<div><label>Drug screen</label><div><span class="badge' + stCls(d.drug_status) + '">' + esc(d.drug_status || 'Not started') + '</span></div></div>' +
       '<div><label>Date sent</label><div>' + esc(d.bg_date_sent || '—') + '</div></div><div><label>Date completed</label><div>' + esc(d.bg_date_completed || '—') + '</div></div></div>' +
@@ -144,7 +274,8 @@
     const f = S.f; const q = f.q.toLowerCase(); const mon = nextMondayDate();
     return S.rows.filter((r) => (S.scope === 'mine' ? r.assigned_recruiter === S.user.id : true)
       && (!f.stage || r.stage === f.stage) && (!f.market || r.target_market === f.market) && (!f.source || r.lead_source === f.source)
-      && (!f.onb || progKey(r.id) === f.onb) && (!f.monday || r.next_call_date === mon || ((r.stage === 'Invited to Opportunity Call' || r.stage === 'Confirmed for Call') && (!r.next_call_date || r.next_call_date >= isoDate(new Date()))))
+      && (!f.onb || overallKey(r.id) === f.onb) && (!f.bass || bassKey(r.id) === f.bass)
+      && (!f.monday || r.next_call_date === mon || ((r.stage === 'Invited to Opportunity Call' || r.stage === 'Confirmed for Call') && (!r.next_call_date || r.next_call_date >= isoDate(new Date()))))
       && (!q || [r.full_name, r.phone, r.email, r.indeed_relay_email, r.location, r.target_market].some((v) => v && String(v).toLowerCase().includes(q))));
   }
 
@@ -168,7 +299,8 @@
       '<div class="seg"><button data-scope="mine" class="' + (S.scope === 'mine' ? 'on' : '') + '">My Recruits</button><button data-scope="all" class="' + (S.scope === 'all' ? 'on' : '') + '">All Recruits</button></div>' +
       '<input type="search" id="q" placeholder="Search name, phone, email, location" value="' + esc(S.f.q) + '">' +
       '<select id="fstage">' + opts(STAGES, S.f.stage, 'All stages') + '</select><select id="fmarket">' + opts(markets, S.f.market, 'All markets') + '</select><select id="fsource">' + opts(SOURCES, S.f.source, 'All sources') + '</select>' +
-      '<select id="fonb" aria-label="Onboarding progress">' + '<option value="">All onboarding</option>' + ONB_PROGRESS.map((x) => '<option value="' + x[0] + '"' + (S.f.onb === x[0] ? ' selected' : '') + '>' + esc(x[1]) + '</option>').join('') + '</select>' +
+      '<select id="fonb" aria-label="Onboarding status">' + kvOpts(ONB_STATUSES, S.f.onb, 'All onboarding') + '</select>' +
+      '<select id="fbass" aria-label="BASS login status">' + kvOpts(BASS_STATUSES, S.f.bass, 'All BASS') + '</select>' +
       '<label class="check"><input type="checkbox" id="fmon"' + (S.f.monday ? ' checked' : '') + '> Upcoming Monday call</label><button class="btn sm" id="add">+ Add candidate</button><span class="muted">' + rows.length + ' shown</span></section>' +
       (S.view === 'table' ? tableHtml(rows) : boardHtml(rows)) + '</main>';
     wire(root);
@@ -177,13 +309,15 @@
   function tableHtml(rows) {
     if (!rows.length) return '<div class="tablewrap"><div class="empty">No candidates match these filters.</div></div>';
     return '<div class="tablewrap"><table><thead><tr>' + (isAdmin() ? '<th><input type="checkbox" id="selall" aria-label="Select all"></th>' : '') +
-      '<th>Candidate</th><th>Contact</th><th>Stage</th><th>Monday call (their time)</th><th>Market</th><th>Source</th><th>Recruiter</th><th>Follow-up</th><th>Onboarding</th></tr></thead><tbody>' +
+      '<th>Candidate</th><th>Contact</th><th>Stage</th><th>Onboarding</th><th>BASS Login</th><th>Monday call (their time)</th><th>Market</th><th>Source</th><th>Recruiter</th><th>Follow-up</th></tr></thead><tbody>' +
       rows.map((r) => '<tr>' + (isAdmin() ? '<td><input type="checkbox" data-sel="' + esc(r.id) + '"' + (S.sel.has(r.id) ? ' checked' : '') + '></td>' : '') +
         '<td><span class="name" data-open="' + esc(r.id) + '">' + esc(r.full_name) + '</span><div class="muted">' + esc(r.location || '') + (r.work_preference ? ' · ' + esc(r.work_preference) : '') + '</div></td>' +
         '<td class="contact">' + contact(r) + '</td><td>' + stageSel(r) + '</td>' +
+        '<td>' + onbBadge(r.id) + '<div class="orow">' + onbBar(r.id) + '</div></td>' +
+        '<td>' + bassBadge(r.id, true) + '</td>' +
         '<td><span class="mono">' + esc(callTime(r.timezone)) + '</span> ' + callBadge(r) + (r.next_call_date ? '<div class="muted">' + esc(fmtDate(r.next_call_date)) + '</div>' : '') + '</td>' +
         '<td>' + esc(r.target_market || '') + (r.target_start_date ? '<div class="muted">start ' + esc(fmtDate(r.target_start_date)) + '</div>' : '') + '</td><td>' + esc(r.lead_source || '') + '</td>' +
-        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td><td><span class="badge" title="Onboarding status">' + esc(r.onboarding_status) + '</span>' + (r.rephub_user_id ? ' <span class="badge ok" title="Rep Hub ' + esc(r.rephub_username) + '">Rep Hub</span>' : '') + '<div class="orow">' + onbBadge(r.id) + onbBar(r.id) + '</div></td></tr>').join('') +
+        '<td>' + esc(r.assigned_recruiter_name || profName(r.assigned_recruiter)) + '</td><td>' + esc(fmtDT(r.next_follow_up_at)) + '</td></tr>').join('') +
       '</tbody></table></div>';
   }
 
@@ -192,7 +326,7 @@
       return '<div class="col"><h3><span>' + esc(s) + '</span><span class="mono muted">' + list.length + '</span></h3>' + list.map((r) =>
         '<div class="kcard"><div class="name" data-open="' + esc(r.id) + '">' + esc(r.full_name) + '</div><div class="meta">' + esc([r.location, r.target_market && '→ ' + r.target_market].filter(Boolean).join(' ')) + '</div>' +
         '<div class="meta mono">Mon call ' + esc(callTime(r.timezone)) + ' ' + callBadge(r) + '</div><div class="contact">' + contact(r) + '</div>' +
-        '<div class="orow">' + onbBadge(r.id) + onbBar(r.id) + '</div><div class="row">' + stageSel(r) + '<span class="muted">' + esc((r.assigned_recruiter_name || profName(r.assigned_recruiter) || '').split(' ')[0]) + '</span></div></div>').join('') + '</div>'; }).join('') + '</div>';
+        '<div class="orow">' + onbBadge(r.id) + bassBadge(r.id, false) + '</div><div class="orow">' + onbBar(r.id) + '</div><div class="row">' + stageSel(r) + '<span class="muted">' + esc((r.assigned_recruiter_name || profName(r.assigned_recruiter) || '').split(' ')[0]) + '</span></div></div>').join('') + '</div>'; }).join('') + '</div>';
   }
 
   function wire(root) {
@@ -206,6 +340,7 @@
     $('#fsource').addEventListener('change', (e) => { S.f.source = e.target.value; render(); });
     $('#fmon').addEventListener('change', (e) => { S.f.monday = e.target.checked; render(); });
     $('#fonb') && $('#fonb').addEventListener('change', (e) => { S.f.onb = e.target.value; render(); });
+    $('#fbass') && $('#fbass').addEventListener('change', (e) => { S.f.bass = e.target.value; render(); });
     $('#add').addEventListener('click', () => openDrawer(null));
     root.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', () => openDrawer(el.dataset.open)));
     root.querySelectorAll('select[data-stage]').forEach((sel) => sel.addEventListener('change', () => moveStage(sel.dataset.stage, sel.value)));
@@ -238,9 +373,17 @@
   }
 
   function exportCsv() {
-    const cols = ['id', 'full_name', 'phone', 'email', 'indeed_relay_email', 'location', 'timezone', 'lead_source', 'job_posting', 'work_preference', 'target_market', 'how_heard', 'applied_date', 'stage', 'assigned_recruiter_name', 'next_call_date', 'call_confirmed', 'call_attended', 'last_contact_at', 'next_follow_up_at', 'target_start_date', 'ready_for_onboarding_at', 'onboarding_status', 'created_at', 'updated_at'];
+    const cols = ['id', 'full_name', 'phone', 'email', 'indeed_relay_email', 'location', 'timezone', 'lead_source', 'job_posting', 'work_preference', 'target_market', 'how_heard', 'applied_date', 'stage', 'assigned_recruiter_name', 'next_call_date', 'call_confirmed', 'call_attended', 'last_contact_at', 'next_follow_up_at', 'target_start_date', 'ready_for_onboarding_at', 'onboarding_status', 'onboarding_progress', 'bass_login_status', 'bass_sales_id', 'att_uid', 'created_at', 'updated_at'];
     const cell = (v) => { const s = v == null ? '' : String(v); return /[",\n]|^[=+\-@]/.test(s) ? '"' + s.replace(/^([=+\-@])/, "'$1").replace(/"/g, '""') + '"' : s; };
-    const csv = [cols.join(',')].concat(S.rows.map((r) => cols.map((c) => cell(r[c])).join(','))).join('\n');
+    const val = (r, c) => {
+      const s = sum(r.id);
+      if (c === 'onboarding_progress') return onbLabel(overallKey(r.id));
+      if (c === 'bass_login_status') return bassLabel(bassKey(r.id));
+      if (c === 'bass_sales_id') return (s && s.bass_sales_id) || '';
+      if (c === 'att_uid') return (s && s.att_uid) || '';
+      return r[c];
+    };
+    const csv = [cols.join(',')].concat(S.rows.map((r) => cols.map((c) => cell(val(r, c))).join(','))).join('\n');
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'vidrio-recruits-' + isoDate(new Date()) + '.csv'; a.click();
   }
 
@@ -294,8 +437,11 @@
       try {
         const res = await api.rephub({ candidate_id: r.id, action });
         if (res.candidate) Object.assign(r, res.candidate);
+        try { setOnb(await api.onboarding()); } catch (_) {}
         toast(res.test ? 'Test invite done (test address, nothing emailed)' : res.created ? 'Rep Hub account created and invite emailed' : res.email_sent ? 'Welcome email sent' : 'Linked to Rep Hub');
-        box.innerHTML = rephubHtml(r); wireRephub(o, r); render();
+        box.innerHTML = rephubHtml(r); wireRephub(o, r);
+        const cbox = $('#onbchk', o); if (cbox) { cbox.innerHTML = checklistHtml(r); wireChecklist(o, r); }
+        render();
       } catch (e) { toast(errMsg(e)); box.innerHTML = rephubHtml(r); wireRephub(o, r); }
     };
     const i = $('#rhinvite', o); i && i.addEventListener('click', () => go('invite', i));
@@ -309,6 +455,7 @@
     const field = (k, label, type, extra) => '<div><label for="d_' + k + '">' + label + '</label><input id="d_' + k + '" name="' + k + '" type="' + (type || 'text') + '" value="' + esc(type === 'datetime-local' ? toLocalInput(r[k]) : r[k] || '') + '"' + (extra || '') + '></div>';
     o.innerHTML = '<aside class="drawer" role="dialog" aria-label="Candidate"><form id="df"><h2>' + esc(r.full_name || 'New candidate') + '</h2>' +
       (id ? '<div class="contact">' + contact(r) + '</div><p class="mono muted">Monday call for them: ' + esc(callTime(r.timezone)) + '</p>' : '') +
+      (id ? '<div class="section" id="onbchk">' + checklistHtml(r) + '</div>' : '') +
       '<div class="section"><h4>Contact</h4><div class="grid2">' + field('full_name', 'Full name', 'text', ' required') + field('phone', 'Phone', 'tel') + field('email', 'Email', 'email') + field('indeed_relay_email', 'Indeed relay email', 'email') + field('location', 'Location (city, state)') +
       '<div><label for="d_tz">Time zone</label><select id="d_tz" name="timezone">' + opts(['PT', 'MT', 'CT', 'ET'], r.timezone) + '</select></div></div></div>' +
       '<div class="section"><h4>Application</h4><div class="grid2"><div><label>Lead source</label><select name="lead_source">' + opts(SOURCES, r.lead_source, '—') + '</select></div>' + field('job_posting', 'Job posting') +
@@ -317,10 +464,10 @@
       '<div><label>Assigned recruiter</label><select name="assigned_recruiter"><option value="">—</option>' + recruiters.map((p) => '<option value="' + esc(p.id) + '"' + (p.id === r.assigned_recruiter ? ' selected' : '') + '>' + esc(p.full_name) + '</option>').join('') + '</select></div>' +
       field('next_call_date', 'Next call date', 'date') + field('target_start_date', 'Target start date', 'date') + field('last_contact_at', 'Last contact', 'datetime-local') + field('next_follow_up_at', 'Next follow-up', 'datetime-local') +
       '<label class="check"><input type="checkbox" name="call_confirmed"' + (r.call_confirmed ? ' checked' : '') + '> Call confirmed</label><label class="check"><input type="checkbox" name="call_attended"' + (r.call_attended ? ' checked' : '') + '> Call attended</label></div></div>' +
-      '<div class="section"><h4>Onboarding handoff</h4><p>Status: ' + (isAdmin() ? '<select name="onboarding_status" class="inline">' + opts(ONB, r.onboarding_status) + '</select>' : '<span class="badge" title="Only an admin can change this">' + esc(r.onboarding_status) + ' 🔒</span>') +
+      '<div class="section"><h4>Onboarding handoff</h4><p>Admin status: ' + (isAdmin() ? '<select name="onboarding_status" class="inline">' + opts(ONB, r.onboarding_status) + '</select>' : '<span class="badge" title="Only an admin can change this">' + esc(r.onboarding_status) + ' 🔒</span>') +
       (r.ready_for_onboarding_at ? ' · ready since ' + esc(fmtDT(r.ready_for_onboarding_at)) : '') + '</p>' + (id ? '<button type="button" class="btn" id="handoff">Hand Off to Onboarding</button>' : '') + '</div>' +
-      (id ? '<div class="section" id="dsionb">' + dsiHtml(id) + '</div>' : '') +
       (id ? '<div class="section" id="rephub">' + rephubHtml(r) + '</div>' : '') +
+      (id ? '<div class="section" id="dsionb">' + dsiHtml(id) + '</div>' : '') +
       '<div class="actions"><button class="btn" type="submit">' + (id ? 'Save changes' : 'Add candidate') + '</button><button class="btn ghost" type="button" id="close">Close</button></div></form>' +
       (id ? '<div class="section"><h4>Notes</h4><form id="nf"><textarea name="body" placeholder="Add a timestamped note…" required maxlength="5000"></textarea><button class="btn sm" type="submit">Add note</button></form><ul class="notes" id="notes"><li class="muted">Loading…</li></ul></div>' : '') + '</aside>';
     o.addEventListener('click', (e) => { if (e.target === o) o.remove(); });
@@ -346,6 +493,7 @@
       if (!isAdmin()) delete patch.onboarding_status;
       try { const u = await api.update(id, patch); Object.assign(r, u, { assigned_recruiter_name: profName(u.assigned_recruiter) }); } catch (err) { return toast(errMsg(err)); }
       if (await handOff(id)) { o.remove(); try { S.rows = await api.candidates(); } catch (e) {} render(); openDrawer(id); } });
+    wireChecklist(o, r);
     wireRephub(o, r);
     if (focusHandoff) ($('#d_target_market', o).value ? $('#d_target_start_date', o) : $('#d_target_market', o)).focus();
     const loadNotes = async () => { try { const n = await api.notes(id);
@@ -370,7 +518,7 @@
 
   if (api && api.onAuth) api.onAuth((ev) => { if (ev === 'PASSWORD_RECOVERY') { S.recovery = true; render(); } });
   if (/type=(invite|recovery)/.test(location.hash)) S.recovery = true;
-  window.VidrioCRM = { nextMondayCall, callTime, STAGES };
+  window.VidrioCRM = { nextMondayCall, callTime, STAGES, ONB_STATUSES, BASS_STATUSES };
   // Re-load the list when the page comes back (phone browsers restore a stale page from memory, and new website applicants
   // or changes made elsewhere would otherwise be missing until a manual reload).
   async function refreshRows() {
